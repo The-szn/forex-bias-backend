@@ -5,174 +5,157 @@ const fetch   = require("node-fetch");
 const app  = express();
 const PORT = process.env.PORT || 3001;
 
-// ── Keys (set these as Environment Variables on Render) ──────────
+// ── Keys (Environment Variables on Render) ───────────────────────
 const FINNHUB_KEY = process.env.FINNHUB_KEY;
-const AV_KEY      = process.env.AV_KEY;
-const CLAUDE_KEY  = process.env.CLAUDE_KEY;
 
-app.use(cors()); // allow all origins — fine for personal use
+app.use(cors());
 app.use(express.json());
 
 // ── Health check ─────────────────────────────────────────────────
 app.get("/", (req, res) => {
-  res.json({ status: "ok", message: "Forex Bias Engine backend running" });
+  res.json({ status: "ok", message: "Forex Bias Expert System backend v2.0" });
 });
 
-// ── Alpha Vantage indicators ─────────────────────────────────────
-app.get("/api/macro", async (req, res) => {
-  const indicators = [
-    { fn: "FEDERAL_FUNDS_RATE", label: "Fed Funds Rate",     currency: "USD", extra: "" },
-    { fn: "CPI",                label: "US CPI",             currency: "USD", extra: "" },
-    { fn: "UNEMPLOYMENT",       label: "US Unemployment",    currency: "USD", extra: "" },
-    { fn: "REAL_GDP",           label: "US Real GDP",        currency: "USD", extra: "" },
-    { fn: "INFLATION",          label: "US Inflation Rate",  currency: "USD", extra: "" },
-    { fn: "TREASURY_YIELD",     label: "10Y Treasury Yield", currency: "USD", extra: "&maturity=10year" },
-  ];
+// ── Country → Currency map ───────────────────────────────────────
+const COUNTRY_CCY = {
+  "us":"USD","united states":"USD",
+  "eu":"EUR","euro zone":"EUR","eurozone":"EUR","germany":"EUR","france":"EUR","italy":"EUR","spain":"EUR",
+  "gb":"GBP","uk":"GBP","united kingdom":"GBP",
+  "jp":"JPY","japan":"JPY",
+  "au":"AUD","australia":"AUD",
+  "ca":"CAD","canada":"CAD",
+  "ch":"CHF","switzerland":"CHF",
+  "nz":"NZD","new zealand":"NZD",
+};
+const toCcy = c => c ? COUNTRY_CCY[c.toLowerCase()] || null : null;
 
-  const rows = [];
-  for (const ind of indicators) {
-    try {
-      const url = `https://www.alphavantage.co/query?function=${ind.fn}&apikey=${AV_KEY}&datatype=json${ind.extra}`;
-      const r   = await fetch(url);
-      const d   = await r.json();
-      const data = d.data || d.RealGDP || [];
-      if (data.length >= 2) {
-        const latest = parseFloat(data[0].value);
-        const prev   = parseFloat(data[1].value);
-        const chg    = (latest - prev).toFixed(3);
-        rows.push(`[${ind.currency}] ${ind.label}: ${latest} | prev: ${prev} | Δ ${chg}`);
-      } else {
-        rows.push(`[${ind.currency}] ${ind.label}: data pending`);
-      }
-    } catch (e) {
-      rows.push(`[${ind.currency}] ${ind.label}: unavailable`);
-    }
-  }
-  res.json({ data: rows.join("\n") });
-});
+// ── Rate decision detector ───────────────────────────────────────
+const rateType = (name="", actual, previous) => {
+  const n = name.toLowerCase();
+  const isRate = n.includes("interest rate") || (n.includes("rate") && n.includes("decision"));
+  if (!isRate) return "DATA";
+  const a = parseFloat(actual), p = parseFloat(previous);
+  if (!isNaN(a) && !isNaN(p)) return a > p ? "RATE_HIKE" : a < p ? "RATE_CUT" : "RATE_HOLD";
+  return "RATE_HOLD";
+};
 
-// ── Finnhub economic calendar ────────────────────────────────────
-app.get("/api/calendar", async (req, res) => {
+// ── ROUTE: Structured calendar events ───────────────────────────
+app.get("/api/expert/calendar", async (req, res) => {
   try {
-    const from = new Date(Date.now() - 7 * 86400000).toISOString().split("T")[0];
-    const to   = new Date(Date.now() + 2 * 86400000).toISOString().split("T")[0];
+    const from = new Date(Date.now() - 3*86400000).toISOString().split("T")[0];
+    const to   = new Date(Date.now() + 1*86400000).toISOString().split("T")[0];
     const url  = `https://finnhub.io/api/v1/calendar/economic?from=${from}&to=${to}&token=${FINNHUB_KEY}`;
     const r    = await fetch(url);
     const d    = await r.json();
 
     const events = (d.economicCalendar || [])
       .filter(e => e.impact === "high" || e.impact === "medium")
-      .slice(0, 25)
       .map(e => {
-        const actual   = e.actual   != null ? e.actual   : "pending";
-        const estimate = e.estimate != null ? e.estimate : "N/A";
-        const prev     = e.prev     != null ? e.prev     : "N/A";
-        let beat = "";
-        if (actual !== "pending" && estimate !== "N/A") {
-          const a = parseFloat(actual), est = parseFloat(estimate);
-          beat = a > est ? "→ BEAT" : a < est ? "→ MISS" : "→ IN-LINE";
-        }
-        return `[${(e.country||"?").toUpperCase()}] ${e.event} | actual: ${actual} | est: ${estimate} | prev: ${prev} ${beat}`;
-      });
+        const currency = toCcy(e.country);
+        if (!currency) return null;
+        const actual   = e.actual   != null ? String(e.actual)   : "";
+        const forecast = e.estimate != null ? String(e.estimate) : "";
+        const previous = e.prev     != null ? String(e.prev)     : "";
+        const name     = e.event || "Unknown";
+        const type     = rateType(name, actual, previous);
+        return { currency, name, actual, forecast, previous, impact: e.impact, type };
+      })
+      .filter(Boolean);
 
-    res.json({ data: events.length ? events.join("\n") : "No high-impact events this week." });
-  } catch (e) {
-    res.json({ data: "Calendar unavailable." });
+    res.json({ events, count: events.length });
+  } catch(e) {
+    res.json({ events: [], count: 0, error: e.message });
   }
 });
 
-// ── Finnhub news ─────────────────────────────────────────────────
-app.get("/api/news", async (req, res) => {
+// ── News currency tagger ─────────────────────────────────────────
+const CCY_KEYWORDS = {
+  USD: ["federal reserve","fed ","dollar","usd","powell","fomc","us economy","us inflation","us jobs","nonfarm","us gdp","us cpi"],
+  EUR: ["ecb","european central bank","euro ","eur","lagarde","eurozone","german","french"],
+  GBP: ["bank of england","boe","pound","gbp","sterling","bailey","uk economy","uk inflation","british"],
+  JPY: ["bank of japan","boj","yen","jpy","ueda","japan","japanese"],
+  AUD: ["reserve bank of australia","rba","aud","australia","aussie"],
+  CAD: ["bank of canada","boc","cad","canada","loonie","canadian"],
+  CHF: ["swiss national bank","snb","chf","swiss franc","switzerland"],
+  NZD: ["rbnz","nzd","new zealand","kiwi"],
+};
+const tagCcy = headline => {
+  const h = headline.toLowerCase();
+  for (const [ccy, kws] of Object.entries(CCY_KEYWORDS)) {
+    if (kws.some(k => h.includes(k))) return ccy;
+  }
+  return null;
+};
+
+// ── ROUTE: Tagged news headlines ─────────────────────────────────
+app.get("/api/expert/news", async (req, res) => {
   try {
     const url = `https://finnhub.io/api/v1/news?category=forex&token=${FINNHUB_KEY}`;
     const r   = await fetch(url);
     const d   = await r.json();
-    const headlines = (Array.isArray(d) ? d : [])
-      .slice(0, 15)
-      .map(n => `• ${n.headline} [${n.source}]`);
-    res.json({ data: headlines.length ? headlines.join("\n") : "No forex news available." });
-  } catch (e) {
-    res.json({ data: "News unavailable." });
-  }
-});
-
-// ── Claude AI analysis ───────────────────────────────────────────
-app.post("/api/analyze", async (req, res) => {
-  const { combined } = req.body;
-  if (!combined) return res.status(400).json({ error: "No data provided" });
-
-  try {
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": CLAUDE_KEY,
-        "anthropic-version": "2023-06-01"
-      },
-      body: JSON.stringify({
-        model: "claude-sonnet-4-20250514",
-        max_tokens: 1500,
-        system: `You are a senior multi-asset macro strategist. Using live economic indicators, calendar releases (with actual vs forecast), and news, generate a comprehensive market bias across FX, metals, indices, and commodities.
-
-Reasoning rules:
-- Calendar BEAT forecast → bullish for that currency
-- Calendar MISS forecast → bearish for that currency
-- Fed hawkish/rate rising → USD bullish, Gold bearish, equities mixed
-- Fed dovish/rate falling → USD bearish, Gold bullish, equities bullish
-- Yield curve flat/inverted → recession risk, risk-off: Gold/JPY/USD up, equities down
-- Risk-off → Gold up, Silver up, indices down, oil volatile, JPY/USD/CHF strong
-- Risk-on → indices up, oil up, AUD/GBP/EUR strong
-- High CPI → hawkish bias, USD strength
-- Weak GDP → dovish, risk-off tilt
-- Geopolitical tension → Gold/JPY spike, indices sell-off, oil spike
-- Strong oil → CAD bullish
-- Conflicting signals → reduce confidence score
-
-Return ONLY valid JSON, no markdown fences, no commentary:
-{
-  "sentiment": "Risk-On|Risk-Off|Neutral",
-  "strongest": "USD",
-  "weakest": "GBP",
-  "fx": {
-    "EURUSD":"Bullish|Bearish|Neutral","GBPUSD":"Bullish|Bearish|Neutral",
-    "USDJPY":"Bullish|Bearish|Neutral","USDCAD":"Bullish|Bearish|Neutral",
-    "AUDUSD":"Bullish|Bearish|Neutral","USDCHF":"Bullish|Bearish|Neutral",
-    "NZDUSD":"Bullish|Bearish|Neutral","GBPJPY":"Bullish|Bearish|Neutral",
-    "EURJPY":"Bullish|Bearish|Neutral","EURGBP":"Bullish|Bearish|Neutral"
-  },
-  "metals": {
-    "XAUUSD":"Bullish|Bearish|Neutral",
-    "XAGUSD":"Bullish|Bearish|Neutral",
-    "XPTUSD":"Bullish|Bearish|Neutral"
-  },
-  "indices": {
-    "US30":"Bullish|Bearish|Neutral","SPX500":"Bullish|Bearish|Neutral",
-    "NAS100":"Bullish|Bearish|Neutral","GER40":"Bullish|Bearish|Neutral",
-    "UK100":"Bullish|Bearish|Neutral","FRA40":"Bullish|Bearish|Neutral",
-    "JPN225":"Bullish|Bearish|Neutral"
-  },
-  "commodities": {
-    "USOIL":"Bullish|Bearish|Neutral",
-    "UKOIL":"Bullish|Bearish|Neutral",
-    "NATGAS":"Bullish|Bearish|Neutral"
-  },
-  "narrative": "3-4 sentences covering key macro drivers across all asset classes",
-  "confidence": 7,
-  "invalidation": "One sentence: the specific data or event that would reverse this bias",
-  "keyDrivers": ["driver 1","driver 2","driver 3","driver 4"]
-}`,
-        messages: [{ role: "user", content: `Generate a full multi-asset bias from this live data:\n\n${combined}` }]
+    const news = (Array.isArray(d) ? d : [])
+      .slice(0, 40)
+      .map(n => {
+        const currency = tagCcy(n.headline || "");
+        if (!currency) return null;
+        return { headline: n.headline, currency, source: n.source };
       })
-    });
-
-    const data  = await response.json();
-    const raw   = (data.content || []).map(b => b.text || "").join("");
-    const clean = raw.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(clean);
-    res.json(parsed);
-  } catch (e) {
-    res.status(500).json({ error: "AI analysis failed", detail: e.message });
+      .filter(Boolean)
+      .slice(0, 20);
+    res.json({ news, count: news.length });
+  } catch(e) {
+    res.json({ news: [], count: 0, error: e.message });
   }
 });
 
-app.listen(PORT, () => console.log(`Forex Bias Backend running on port ${PORT}`));
+// ── ROUTE: Risk proxy — live Gold + SPY quotes ───────────────────
+app.get("/api/expert/risk", async (req, res) => {
+  try {
+    const [gRes, sRes] = await Promise.all([
+      fetch(`https://finnhub.io/api/v1/quote?symbol=OANDA:XAU_USD&token=${FINNHUB_KEY}`),
+      fetch(`https://finnhub.io/api/v1/quote?symbol=SPY&token=${FINNHUB_KEY}`),
+    ]);
+    const gold = await gRes.json();
+    const spx  = await sRes.json();
+
+    const goldPct = gold.pc ? +((( gold.c - gold.pc) / gold.pc)*100).toFixed(2) : 0;
+    const spxPct  = spx.pc  ? +((( spx.c  - spx.pc)  / spx.pc) *100).toFixed(2) : 0;
+
+    const goldUp  = goldPct >=  1;
+    const spxUp   = spxPct  >=  1;
+    const spxDown = spxPct  <= -1;
+
+    let sentiment = "Neutral", trigger = "No strong cross-asset signal";
+    if (goldUp && spxDown) {
+      sentiment = "Risk-Off";
+      trigger   = `Gold +${goldPct}% and S&P500 ${spxPct}% signal flight to safety`;
+    } else if (spxUp && !goldUp) {
+      sentiment = "Risk-On";
+      trigger   = `S&P500 +${spxPct}% with stable gold signals broad risk appetite`;
+    } else if (goldUp && spxUp) {
+      trigger   = `Mixed — both Gold +${goldPct}% and S&P500 +${spxPct}% rising`;
+    }
+
+    res.json({ goldPrice: gold.c, goldPct, spxPrice: spx.c, spxPct, goldUp, spxUp, spxDown, sentiment, trigger });
+  } catch(e) {
+    res.json({ goldUp: false, spxDown: false, spxUp: false, sentiment: "Neutral", trigger: "Risk data unavailable", error: e.message });
+  }
+});
+
+// ── ROUTE: All data in one call ──────────────────────────────────
+app.get("/api/expert/all", async (req, res) => {
+  try {
+    const base = `http://localhost:${PORT}`;
+    const [cR, nR, rR] = await Promise.all([
+      fetch(`${base}/api/expert/calendar`),
+      fetch(`${base}/api/expert/news`),
+      fetch(`${base}/api/expert/risk`),
+    ]);
+    const [calendar, news, risk] = await Promise.all([cR.json(), nR.json(), rR.json()]);
+    res.json({ calendar, news, risk });
+  } catch(e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.listen(PORT, () => console.log(`Forex Bias Expert System v2.0 running on port ${PORT}`));
